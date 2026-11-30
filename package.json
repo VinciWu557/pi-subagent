@@ -24,9 +24,12 @@
   "scripts": {
     "build": "bun build subagent.ts --target node --outfile subagent.js",
     "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
     "test:e2e": "bash tests/picker-exit.sh",
     "test:reclaim": "bash tests/reclaim.sh",
-    "test:lifecycle": "bash tests/lifecycle.sh"
+    "test:lifecycle": "bash tests/lifecycle.sh",
+    "test:channel": "bash tests/channel.sh",
+    "test": "npm run typecheck && npm run test:reclaim && npm run test:lifecycle && npm run test:channel"
   },
   "bin": {
     "subagent": "subagent.js"
@@ -42,5 +45,8 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
   }
 }

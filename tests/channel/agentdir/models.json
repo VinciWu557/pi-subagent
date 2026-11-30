@@ -1,0 +1,45 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "fake": {
+      "name": "Fake",
+      "baseUrl": "http://127.0.0.1:8791/v1",
+      "api": "openai-completions",
+      "apiKey": "fake-key",
+      "models": [
+        {
+          "id": "fake-1",
+          "name": "Fake 1",
+          "reasoning": false,
+          "input": [
+            "text"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 200000,
+          "maxTokens": 4096
+        },
+        {
+          "id": "fake-small",
+          "name": "Fake 1",
+          "reasoning": false,
+          "input": [
+            "text"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 6000,
+          "maxTokens": 1024
+        }
+      ]
+    }
+  }
+}
