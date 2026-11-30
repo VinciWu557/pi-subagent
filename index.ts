@@ -25,6 +25,7 @@ import {
 	assistantText,
 	getRunsDir,
 	inspectRuns,
+	isBeingRead,
 	isEventsFile,
 	isProcessAlive,
 	markCrashNotified,
@@ -63,15 +64,22 @@ const CLIENT_POLL_INTERVAL_MS = 500;
  */
 const DELIVERY_INTERVAL_MS = 1000;
 const COMPLETION_TYPE = "subagent.completion";
+/**
+ * States a process is in when it stopped without finishing its turn. "exited" is the opposite: the
+ * turn wrote its line and the process then left on its own, which is an end nobody needs a notice for.
+ * "interrupted" is absent on purpose: a signal aborts the turn first, so the child writes an aborted
+ * line before it exits, and the line is the notice. Counting the state as well reports one ending twice.
+ */
+const MID_WORK_DEATHS: ReadonlySet<RunState> = new Set(["busy", "starting", "crashed", "error"]);
 
 interface Pending {
 	run: Run;
 	kind: "settled" | "aborted" | "crashed";
-	/** For a crash, the state that says how it ended (crashed, exited, interrupted, error). */
-	label?: RunState;
 	text: string;
 	/** Event seq; absent for a crash, which is deduplicated by its marker file instead. */
 	seq?: number;
+	/** For a crash, the last event seq the run wrote: each death is keyed by the line before it. */
+	afterSeq?: number;
 }
 
 /** `details` on the custom message, so a renderer or a later reader can tell the lines apart. */
@@ -79,12 +87,10 @@ type CompletionDetails =
 	| { kind: Pending["kind"]; handle: string; seq?: number }
 	| { kind: "digest"; items: { handle: string; kind: string; seq?: number }[] };
 
-/** How an ending reads: a normal end, a crash, or a run that went away with the session. */
+/** How an ending reads: a normal end, a crash, or a run that stopped mid-turn. */
 function endingLabel(item: Pending): string {
 	if (item.kind === "settled") return "finished";
-	if (item.kind === "aborted" || item.label === "interrupted") return "was interrupted";
-	if (item.label === "exited") return "exited";
-	// starting, busy, crashed and error all mean the same thing to a reader: no result came back.
+	if (item.kind === "aborted") return "was interrupted";
 	return "crashed";
 }
 
@@ -103,13 +109,6 @@ function digestContent(pending: Pending[]): string {
 		return `- ${item.run.displayName}: ${endingLabel(item)} — ${summary.slice(0, 160)}`;
 	});
 	return `[subagent] ${pending.length} subagents ended while this session was closed\n\n${lines.join("\n")}`;
-}
-
-function crashReason(state: RunState, error: string | undefined): string {
-	if (error) return error;
-	if (state === "interrupted") return "Interrupted when this session closed.";
-	if (state === "exited") return "Exited without a result.";
-	return "The process is gone.";
 }
 
 /** The text of the last assistant turn, taken from the live session rather than the transcript file. */
@@ -214,7 +213,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 	}
 
 	const openPicker = async (ctx: ExtensionContext): Promise<void> => {
-		const runs = await activeRuns(ctx.sessionManager.getSessionId());
+		const runs = await activeRuns(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
 		if (runs.length === 0) {
 			ctx.ui.notify("No active subagents spawned by this session", "info");
 			return;
@@ -305,7 +304,9 @@ export default function subagentExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerMessageRenderer(COMPLETION_TYPE, (message, _options, theme) => {
-		const [headline, ...rest] = message.content.split("\n");
+		// Only this extension's own sends reach here, and they always carry plain text.
+		const content = typeof message.content === "string" ? message.content : "";
+		const [headline = "", ...rest] = content.split("\n");
 		const kind = (message.details as { kind?: string } | undefined)?.kind;
 		const color = kind === "settled" || kind === "digest" ? "success" : "warning";
 		return new Text(theme.fg(color, headline) + theme.fg("text", `\n${rest.join("\n")}`), 0, 0);
@@ -364,51 +365,58 @@ export default function subagentExtension(pi: ExtensionAPI) {
 		};
 
 		/**
-		 * Completions and crashes are both read from disk, never from memory, so a reload or a crash
-		 * between the child finishing and the parent waking up costs nothing: the next tick reads the
-		 * same lines and the same marker files.
+		 * A run ends once per turn: each turn either writes an event line or dies without one, so one tick
+		 * can owe the parent both. Everything read here is on disk, so a reload or a crash between the
+		 * child finishing and the parent waking up costs nothing: the next tick reads the same files.
 		 */
-		/** A run that produced a result is never also reported as having died. */
-		const crashPending = async (run: Run, boot: boolean): Promise<Pending | undefined> => {
-			if (wasCrashNotified(run.dir)) return undefined;
+		const crashPending = async (run: Run, afterSeq: number): Promise<Pending | undefined> => {
 			const pid = run.pid;
+			// Nothing records this run's process, so its end cannot be observed. Records written before
+			// this channel existed have no pid, and announcing them as crashes would be a lie.
+			if (pid === undefined) return undefined;
+			if (wasCrashNotified(run.dir, afterSeq)) return undefined;
+			// A finished turn leaves "idle" and then "exited"; the probe below is not worth its cost there.
+			if (!MID_WORK_DEATHS.has(run.state)) return undefined;
 			// The cheap check first: a live pid needs no socket probe at all.
-			if (pid !== undefined && isProcessAlive(pid)) return undefined;
+			if (isProcessAlive(pid)) return undefined;
 			const snapshot = await run.inspect();
 			if (snapshot.alive) return undefined;
-			// Nothing has reported yet, so only the boot grace can tell a boot from a corpse.
-			if (pid === undefined && snapshot.state === "starting") return undefined;
-			// This parent interrupts its children on shutdown; saying so mid-session is noise.
-			if (snapshot.state === "interrupted" && !boot) return undefined;
-			return { run, kind: "crashed", label: snapshot.state, text: crashReason(snapshot.state, run.error) };
+			return { run, kind: "crashed", text: run.error ?? "The process is gone.", afterSeq };
 		};
 
-		const pendingOf = async (run: Run, boot: boolean): Promise<Pending[]> => {
-			const last = delivered.get(run.handle) ?? readDeliveredSeq(run.dir);
+		const pendingOf = async (run: Run): Promise<Pending[]> => {
+			// `subagent wait` is printing this result into the parent's transcript right now.
+			if (isBeingRead(run.dir)) return [];
+			// A `subagent wait` in the parent's own shell advances the file; this map only remembers
+			// what this process confirmed, so the file is the one that can be ahead.
+			const last = Math.max(delivered.get(run.handle) ?? 0, readDeliveredSeq(run.dir));
 			delivered.set(run.handle, last);
 			const events = readRunEvents(run.dir);
-			if (events.length > 0) {
-				return events
-					.filter((event) => event.seq > last && !sent.has(markKey(run.handle, event.seq)))
-					.map((event) => ({ run, kind: event.kind, text: event.text, seq: event.seq }));
-			}
-			const crash = await crashPending(run, boot);
-			return crash ? [crash] : [];
+			const fresh = events
+				.filter((event) => event.seq > last && !sent.has(markKey(run.handle, event.seq)))
+				.map((event) => ({ run, kind: event.kind, text: event.text, seq: event.seq }));
+			// A run ends once per turn, so one tick can owe the parent a line and a death at the same time.
+			const crash = await crashPending(run, events.at(-1)?.seq ?? 0);
+			return crash ? [...fresh, crash] : fresh;
 		};
 
-		const collectPending = async (boot: boolean): Promise<Pending[]> => {
+		const collectPending = async (): Promise<Pending[]> => {
 			const ctx = widgetContext;
 			if (!ctx) return [];
 			const runs = Run.list(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
 			const pending: Pending[] = [];
-			for (const run of runs) pending.push(...(await pendingOf(run, boot)));
+			for (const run of runs) pending.push(...(await pendingOf(run)));
 			return pending;
 		};
 
-		const sendCompletion = (content: string, details: CompletionDetails): void => {
+		/**
+		 * A finished turn wakes the agent; an aborted one does not. The parent's own Escape caused
+		 * most aborts, and a fresh turn right after an abort is the one thing nobody asked for.
+		 */
+		const sendCompletion = (content: string, details: CompletionDetails, wake: boolean): void => {
 			const message = { customType: COMPLETION_TYPE, content, display: true, details };
 			// triggerTurn is explicit on purpose: it defaults to false, which appends without waking anyone.
-			pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
+			pi.sendMessage(message, { triggerTurn: wake, deliverAs: "steer" });
 		};
 
 		/**
@@ -435,25 +443,29 @@ export default function subagentExtension(pi: ExtensionAPI) {
 
 		const deliverEach = (pending: Pending[]): void => {
 			for (const item of pending) {
-				if (item.seq === undefined && !markCrashNotified(item.run.dir, item.kind)) continue;
-				sendCompletion(completionContent(item), { kind: item.kind, handle: item.run.handle, seq: item.seq });
+				if (item.seq === undefined && !markCrashNotified(item.run.dir, item.kind, item.afterSeq ?? 0)) continue;
+				const details = { kind: item.kind, handle: item.run.handle, seq: item.seq };
+				sendCompletion(completionContent(item), details, item.kind !== "aborted");
 				handOver(item);
 			}
 		};
 
 		const deliverDigest = (pending: Pending[]): void => {
-			for (const item of pending) {
-				if (item.seq === undefined) markCrashNotified(item.run.dir, item.kind);
-			}
-			sendCompletion(digestContent(pending), {
-				kind: "digest",
-				items: pending.map(({ run, kind, seq }) => ({ handle: run.handle, kind, seq })),
-			});
-			for (const item of pending) handOver(item);
+			// A notice another parent already claimed is not repeated here either.
+			const items = pending.filter(
+				(item) => item.seq !== undefined || markCrashNotified(item.run.dir, item.kind, item.afterSeq ?? 0),
+			);
+			sendCompletion(
+				digestContent(items),
+				{ kind: "digest", items: items.map(({ run, kind, seq }) => ({ handle: run.handle, kind, seq })) },
+				true,
+			);
+			for (const item of items) handOver(item);
 		};
 
 		const deliverCompletions = async (boot = false): Promise<void> => {
-			if (!widgetContext) return;
+			const ctx = widgetContext;
+			if (!ctx) return;
 			if (delivering) {
 				// A second line landed while the first delivery was in flight; do not drop it.
 				deliverAgain = true;
@@ -461,7 +473,8 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			}
 			delivering = true;
 			try {
-				const pending = await collectPending(boot);
+				confirmDelivered(ctx);
+				const pending = await collectPending();
 				if (pending.length === 0) return;
 				// One wakeup for everything that ended while the session was closed.
 				if (boot && pending.length > 1) deliverDigest(pending);
@@ -507,13 +520,26 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			deliveryWatcher = undefined;
 		};
 
-		/** A completion in the transcript is the only proof that it reached the context. */
-		pi.on("message_start", (event) => {
-			const message = event.message;
-			if (message.role !== "custom" || message.customType !== COMPLETION_TYPE) return;
-			const details = message.details as CompletionDetails | undefined;
-			confirm(details?.items ?? [{ handle: details?.handle ?? "", seq: details?.seq }]);
-		});
+		/** The marks a completion message carries, read back from the session entry. */
+		const marksOf = (details: unknown): { handle: string; seq?: number }[] => {
+			const value = details as { kind?: string; handle?: unknown; seq?: unknown; items?: unknown } | undefined;
+			if (value?.kind === "digest" && Array.isArray(value.items)) return value.items as { handle: string; seq?: number }[];
+			if (typeof value?.handle !== "string") return [];
+			return [{ handle: value.handle, seq: typeof value.seq === "number" ? value.seq : undefined }];
+		};
+
+		/**
+		 * The session entry is the only proof that a completion reached the context. `message_start` is
+		 * not that proof: it reaches extensions from the agent loop, so a message appended without a
+		 * turn emits it to the driver but never to an extension. Read the transcript instead.
+		 */
+		const confirmDelivered = (ctx: ExtensionContext): void => {
+			if (sent.size === 0) return;
+			for (const entry of ctx.sessionManager.getEntries()) {
+				if (entry.type !== "custom_message" || entry.customType !== COMPLETION_TYPE) continue;
+				confirm(marksOf(entry.details));
+			}
+		};
 
 		pi.on("session_start", async (_event, ctx) => {
 			widgetContext = ctx;

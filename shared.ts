@@ -14,7 +14,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, basename } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { connect, createServer, type Server } from "node:net";
 
 export type RunState = "starting" | "busy" | "idle" | "exited" | "interrupted" | "crashed" | "error";
@@ -206,6 +206,7 @@ const RUN_FILE = "run.json";
 const STATUS_FILE = "status.json";
 const EVENTS_FILE = "events.jsonl";
 const DELIVERED_FILE = "delivered.json";
+const READING_FILE = "reading.json";
 const VIEW_FILE = "view.json";
 const LOCK_FILE = "alive.sock";
 const LOCK_PROBE_TIMEOUT_MS = 250;
@@ -213,6 +214,8 @@ const LOCK_RELEASE_POLL_MS = 50;
 const LOCK_RELEASE_TIMEOUT_MS = 3000;
 /** A run that has not bound its lock yet is booting, not dead. */
 const START_GRACE_MS = 60_000;
+/** How long a `subagent wait` can go without refreshing its reading marker. */
+const READING_TTL_MS = 30_000;
 const CRASH_FILE = "crashed.json";
 const DAY_MS = 86_400_000;
 const TRASH_DIR = ".trash";
@@ -271,7 +274,7 @@ export function eventsPath(runDir: string): string {
 
 /** A watcher gets every write under the runs root; only completion lines wake the parent. */
 export function isEventsFile(file: string): boolean {
-	return file.endsWith(`/${EVENTS_FILE}`) || file === EVENTS_FILE;
+	return basename(file) === EVENTS_FILE;
 }
 
 function isRunEvent(value: unknown): value is RunEvent {
@@ -324,30 +327,50 @@ export function readDeliveredSeq(runDir: string): number {
 /**
  * A crash is observed by the parent, so it cannot share the child's event sequence: the child might
  * still be alive and writing. One marker file per run keeps the notice at-most-once.
+ * `afterSeq` is the last event line the run wrote before it died: a run turns over several times,
+ * and each death after a different line is a notice of its own.
  */
-export function wasCrashNotified(runDir: string): boolean {
-	const value = readJson(join(runDir, CRASH_FILE)) as { version?: unknown; kind?: unknown } | undefined;
-	return value?.version === 1 && typeof value.kind === "string";
+interface CrashMarker {
+	version: 1;
+	kind: string;
+	afterSeq: number;
+	at: string;
 }
 
-/** Returns false when another tick (or a previous parent) already reported this run. */
-export function markCrashNotified(runDir: string, kind: string): boolean {
+function readCrashMarker(runDir: string): CrashMarker | undefined {
+	const value = readJson(join(runDir, CRASH_FILE)) as Partial<CrashMarker> | undefined;
+	if (value?.version !== 1 || typeof value.kind !== "string") return undefined;
+	return { version: 1, kind: value.kind, afterSeq: value.afterSeq ?? 0, at: value.at ?? "" };
+}
+
+export function wasCrashNotified(runDir: string, afterSeq: number): boolean {
+	const marker = readCrashMarker(runDir);
+	return marker !== undefined && marker.afterSeq >= afterSeq;
+}
+
+/** Returns false when another tick (or a previous parent) already reported this ending. */
+export function markCrashNotified(runDir: string, kind: string, afterSeq: number): boolean {
+	const marker: CrashMarker = { version: 1, kind, afterSeq, at: new Date().toISOString() };
+	const path = join(runDir, CRASH_FILE);
 	mkdirSync(runDir, { recursive: true, mode: 0o700 });
 	try {
-		writeFileSync(
-			join(runDir, CRASH_FILE),
-			JSON.stringify({ version: 1, kind, at: new Date().toISOString() }),
-			{ encoding: "utf8", mode: 0o600, flag: "wx" },
-		);
+		// `wx` keeps two parents from claiming the same first notice; the body matches writeJson.
+		writeFileSync(path, `${JSON.stringify(marker, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
 		return true;
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-		throw error;
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 	}
+	// The file is there, so this run ended before. A later ending moves the marker forward.
+	if (wasCrashNotified(runDir, afterSeq)) return false;
+	writeJson(path, marker);
+	return true;
 }
 
 /** EPERM means the pid exists but belongs to another user, which still counts as alive. */
 export function isProcessAlive(pid: number): boolean {
+	// Signal 0 asks whether the pid exists. Zero and negatives address a process group instead,
+	// which answers yes on behalf of the whole group.
+	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -364,8 +387,32 @@ function panePid(tmuxSession: string): number | undefined {
 	return Number.isInteger(pid) && pid > 0 ? pid : undefined;
 }
 
+/**
+ * Only ever grows: `subagent wait` writes it from the parent's own shell while this session is live,
+ * and the extension writes it when a delivery is confirmed. Either may be ahead of the other.
+ */
 export function markDelivered(runDir: string, seq: number): void {
+	if (seq <= readDeliveredSeq(runDir)) return;
 	writeJson(join(runDir, DELIVERED_FILE), { version: 1, seq, at: new Date().toISOString() });
+}
+
+/**
+ * `subagent wait` prints the result straight into the parent's transcript, so the push channel has to
+ * stand down while that read runs: the same result twice is worse than a moment of silence.
+ */
+export function markReading(runDir: string): void {
+	writeJson(join(runDir, READING_FILE), { version: 1, at: new Date().toISOString() });
+}
+
+export function clearReading(runDir: string): void {
+	rmSync(join(runDir, READING_FILE), { force: true });
+}
+
+/** A marker nobody refreshed means the reader is gone; the run must not stay muted. */
+export function isBeingRead(runDir: string): boolean {
+	const value = readJson(join(runDir, READING_FILE)) as { version?: unknown; at?: unknown } | undefined;
+	if (value?.version !== 1 || typeof value.at !== "string") return false;
+	return Date.now() - Date.parse(value.at) < READING_TTL_MS;
 }
 
 export function isValidRunName(value: unknown): value is string {
@@ -582,6 +629,9 @@ export class Run {
 	}
 
 	launch(initialArgs: string[] = []): void {
+		// A pid left in status.json belongs to the process that just ended, and it would outrank the
+		// pane pid below until the new child reports its own: that reads as a dead run mid-launch.
+		this.updateStatus({ pid: undefined });
 		launchProcess(this.descriptor, initialArgs);
 		// Recorded here so a child that dies before its first turn is still visibly dead, not
 		// "starting" until the boot grace expires.

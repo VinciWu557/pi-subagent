@@ -8,12 +8,15 @@ import { fileURLToPath } from "node:url";
 import {
 	assistantText,
 	CHOICE_FIELDS,
+	clearReading,
 	configSources,
 	getRunsDir,
 	inboxDir,
+	isValidRunName,
 	listTrash,
 	listUnreadableRuns,
 	markDelivered,
+	markReading,
 	mergeConfigs,
 	purgeTrash,
 	readLatestAssistant,
@@ -21,7 +24,6 @@ import {
 	removeRunDir,
 	reconcileAll,
 	Run,
-	isValidRunName,
 	type ChoiceField,
 	type ConfigSource,
 	type ModelChoice,
@@ -442,6 +444,8 @@ async function waitSubagent(args: string[]): Promise<void> {
 	while (Date.now() < deadline) {
 		const view = await getRun(handle).reconcile();
 		const { run } = view;
+		// Refreshed every poll so the push channel keeps standing down for as long as this read runs.
+		markReading(run.dir);
 		const state = view.state;
 		if (state === "error") fail(run.error || `${handle} failed`);
 		if (state === "crashed") fail(`${handle} crashed before finishing`);
@@ -455,10 +459,11 @@ async function waitSubagent(args: string[]): Promise<void> {
 		const message = readLatestAssistant(run.sessionFile);
 		if (!message) fail(`${handle} finished without an assistant response`);
 		process.stdout.write(`${handle} finished\n\n${assistantText(message)}\n`);
-		// The caller just read the result, so the parent extension must not report it a second time.
+		// The caller just read the result, so the extension must not report it a second time.
 		if (process.env.PI_SESSION_FILE === run.parentSessionFile) {
 			markDelivered(run.dir, readRunEvents(run.dir).at(-1)?.seq ?? 0);
 		}
+		clearReading(run.dir);
 		if (message.stopReason === "error" || message.stopReason === "aborted") process.exitCode = 1;
 		return;
 	}

@@ -24,7 +24,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, basename } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { connect, createServer } from "node:net";
 function getAgentDir() {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -119,6 +119,7 @@ var RUN_FILE = "run.json";
 var STATUS_FILE = "status.json";
 var EVENTS_FILE = "events.jsonl";
 var DELIVERED_FILE = "delivered.json";
+var READING_FILE = "reading.json";
 var VIEW_FILE = "view.json";
 var LOCK_FILE = "alive.sock";
 var LOCK_PROBE_TIMEOUT_MS = 250;
@@ -186,6 +187,10 @@ function readRunEvents(runDir) {
   }
   return events;
 }
+function readDeliveredSeq(runDir) {
+  const value = readJson(join(runDir, DELIVERED_FILE));
+  return value?.version === 1 && typeof value.seq === "number" ? value.seq : 0;
+}
 function panePid(tmuxSession) {
   const result = spawnSync("tmux", ["list-panes", "-t", tmuxSession, "-F", "#{pane_pid}"], { encoding: "utf8" });
   if (result.status !== 0)
@@ -194,7 +199,15 @@ function panePid(tmuxSession) {
   return Number.isInteger(pid) && pid > 0 ? pid : undefined;
 }
 function markDelivered(runDir, seq) {
+  if (seq <= readDeliveredSeq(runDir))
+    return;
   writeJson(join(runDir, DELIVERED_FILE), { version: 1, seq, at: new Date().toISOString() });
+}
+function markReading(runDir) {
+  writeJson(join(runDir, READING_FILE), { version: 1, at: new Date().toISOString() });
+}
+function clearReading(runDir) {
+  rmSync(join(runDir, READING_FILE), { force: true });
 }
 function isValidRunName(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 64 && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
@@ -347,6 +360,7 @@ class Run {
     writeJson(join(this.dir, VIEW_FILE), this.view);
   }
   launch(initialArgs = []) {
+    this.updateStatus({ pid: undefined });
     launchProcess(this.descriptor, initialArgs);
     const pid = panePid(this.descriptor.tmuxSession);
     if (pid !== undefined)
@@ -1052,6 +1066,7 @@ async function waitSubagent(args) {
   while (Date.now() < deadline) {
     const view = await getRun(handle).reconcile();
     const { run } = view;
+    markReading(run.dir);
     const state = view.state;
     if (state === "error")
       fail(run.error || `${handle} failed`);
@@ -1073,6 +1088,7 @@ ${assistantText(message)}
     if (process.env.PI_SESSION_FILE === run.parentSessionFile) {
       markDelivered(run.dir, readRunEvents(run.dir).at(-1)?.seq ?? 0);
     }
+    clearReading(run.dir);
     if (message.stopReason === "error" || message.stopReason === "aborted")
       process.exitCode = 1;
     return;

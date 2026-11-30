@@ -4,7 +4,7 @@ Observable, turn-scoped Pi subagents for independent reviews, investigations, an
 
 A fork of [badlogic/pi-subagent](https://github.com/badlogic/pi-subagent), adding presets, an interactive picker, a config file, and Esc-to-interrupt.
 
-Each subagent runs in its own tmux session with a dedicated Pi JSONL session. The parent can inspect status, wait for durable results, steer active work, queue follow-ups, or attach directly to the child TUI.
+Each subagent runs in its own tmux session with a dedicated Pi JSONL session. The parent can inspect status, collect durable results, steer active work, queue follow-ups, or attach directly to the child TUI.
 
 ## Requirements
 
@@ -74,6 +74,12 @@ Restrict tools for a read-only investigation:
 subagent spawn --tools read,grep,find,ls --prompt "Investigate the failure"
 ```
 
+Block until the first turn ends and print its result:
+
+```sh
+subagent spawn --wait --prompt "Review the diff"
+```
+
 Manage a run by its generated handle:
 
 ```sh
@@ -92,6 +98,18 @@ Use `/subagent` to select and attach to an active child. The status widget shows
 Inside a child, the exit key (`ctrl+q` unless configured) returns to the parent session, whether the child is idle or working. Detaching with `ctrl+b d` still works where the child was attached rather than switched to.
 
 Pressing Esc aborts the parent turn and interrupts every child that is mid-work. Interrupted children keep their transcript and accept the next `subagent send`; their turn ends when it settles.
+
+## Results arrive on their own
+
+A spawned child does not have to be waited for. When its turn settles, the child appends one line to `<runDir>/events.jsonl`; the extension watches the run root and delivers that line into the parent session within milliseconds, as a message that starts a turn. Spawn several children for parallel work and pick their results up as they arrive.
+
+Delivery is durable: the cursor lives in `delivered.json`, and a line the parent has not confirmed is delivered again after a reload or a restart. Everything that ended while the session was closed arrives as one digest message on the next start, one line per run.
+
+A child that dies without settling is reported too. The pid is recorded at launch (the tmux pane pid) and again when the child has a session, so a child that dies at boot is noticed within a second instead of after the 60-second grace. Crash notices are claimed with `crashed.json` before they are sent, so a run is never reported twice for the same ending; a run that ends more than once (a crash, a `subagent send`, another crash) is reported once per ending.
+
+`spawn --wait` waits for the first turn and prints the same text `wait` does, for the cases where the next step truly depends on the result. It also marks the result as read, so the extension does not deliver it a second time.
+
+An aborted turn is delivered without starting a turn of its own: pressing Esc in the parent aborts every working child, and waking the parent again right after an abort is noise.
 
 ## Configuration
 
