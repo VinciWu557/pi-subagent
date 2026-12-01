@@ -535,7 +535,7 @@ async function gcSubagents(args: string[]): Promise<void> {
 
 async function listSubagents(args: string[]): Promise<void> {
 	if (args.length !== 0) usage();
-	const runs = await reconcileAll(process.env.PI_SESSION_ID || undefined, process.env.PI_SESSION_FILE || undefined);
+	const runs = await reconcileAll(process.env.PI_SESSION_ID || undefined);
 	if (runs.length === 0) {
 		process.stdout.write("No subagents\n");
 		return;

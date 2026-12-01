@@ -235,8 +235,7 @@ function parseStatus(value) {
     hasStarted: status.hasStarted === true,
     childSessionId: typeof status.childSessionId === "string" ? status.childSessionId : undefined,
     updatedAt: typeof status.updatedAt === "string" ? status.updatedAt : new Date(0).toISOString(),
-    error: typeof status.error === "string" ? status.error : undefined,
-    pid: typeof status.pid === "number" ? status.pid : undefined
+    error: typeof status.error === "string" ? status.error : undefined
   };
 }
 function initialStatus(descriptor) {
@@ -274,17 +273,18 @@ class Run {
   static find(handle) {
     return Run.load(join(getRunsDir(), handle));
   }
-  static list(parentSessionId, parentSessionFile) {
+  static list(parentSessionId) {
     const root = getRunsDir();
     if (!existsSync(root))
       return [];
     const runs = [];
-    const mine = (run) => !parentSessionId || run.parentSessionId === parentSessionId || parentSessionFile !== undefined && run.parentSessionFile === parentSessionFile;
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith("."))
         continue;
       const run = Run.load(join(root, entry.name));
-      if (!run || !mine(run))
+      if (!run)
+        continue;
+      if (parentSessionId && run.parentSessionId !== parentSessionId)
         continue;
       runs.push(run);
     }
@@ -360,14 +360,11 @@ class Run {
     writeJson(join(this.dir, VIEW_FILE), this.view);
   }
   launch(initialArgs = []) {
-    this.updateStatus({ pid: undefined });
     launchProcess(this.descriptor, initialArgs);
-    const pid = panePid(this.descriptor.tmuxSession);
-    if (pid !== undefined)
-      this.updateDescriptor({ pid });
+    this.updateDescriptor({ pid: panePid(this.descriptor.tmuxSession) });
   }
   get pid() {
-    return this.status.pid ?? this.descriptor.pid;
+    return this.descriptor.pid;
   }
   queue(payload) {
     return queueInboxMessage(this.dir, payload);
@@ -449,9 +446,9 @@ class Run {
     return !this.hasStarted && !this.hasTranscript() && !this.hasInbox();
   }
 }
-async function reconcileAll(parentSessionId, parentSessionFile) {
+async function reconcileAll(parentSessionId) {
   const results = [];
-  for (const run of Run.list(parentSessionId, parentSessionFile)) {
+  for (const run of Run.list(parentSessionId)) {
     results.push(await run.reconcile());
   }
   return results;
@@ -1165,7 +1162,7 @@ async function gcSubagents(args) {
 async function listSubagents(args) {
   if (args.length !== 0)
     usage();
-  const runs = await reconcileAll(process.env.PI_SESSION_ID || undefined, process.env.PI_SESSION_FILE || undefined);
+  const runs = await reconcileAll(process.env.PI_SESSION_ID || undefined);
   if (runs.length === 0) {
     process.stdout.write(`No subagents
 `);

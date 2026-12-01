@@ -15,8 +15,11 @@ await main(async () => {
 	h.fakeLog = join(h.dir, "fake.log");
 	h.server = await startFake(8885, h.fakeLog);
 	h.agentDir = makeAgentDir(join(h.dir, "agentdir"), 8885);
+	// A chosen session id, so a fixture can name the parent before the parent exists.
 	const sessionFile = join(h.dir, "session.jsonl");
-	const common = { parentSessionFile: sessionFile, pid: await exitedProcess() };
+	const sessionId = "01a22c95-0000-7000-8000-00000000c12a";
+	writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd: h.dir })}\n`);
+	const common = { parentSessionId: sessionId, parentSessionFile: sessionFile, pid: await exitedProcess() };
 
 	// d1: settled while a `wait` is printing the result, so the push channel has to stay quiet.
 	const reading = makeRun(h, "d1", { ...common, status: { state: "exited", hasStarted: true } });
@@ -30,7 +33,10 @@ await main(async () => {
 	writeFileSync(join(second, "crashed.json"), JSON.stringify({ version: 1, kind: "crashed", afterSeq: 0, at: new Date().toISOString() }));
 
 	// d3: a record from before this channel, with no pid to observe and no event line.
-	makeRun(h, "d3", { parentSessionFile: sessionFile, status: { state: "exited", hasStarted: true } });
+	makeRun(h, "d3", { parentSessionId: sessionId, status: { state: "exited", hasStarted: true } });
+
+	// d4: busy, with the pid of a process that is certainly alive. Nothing to report.
+	makeRun(h, "d4", { parentSessionId: sessionId, pid: process.pid, status: { state: "busy", hasStarted: true } });
 
 	h.start(["--session", sessionFile]);
 	await h.waitFor((e) => e.kind === "agent_settled", 20000, "parent settle");
@@ -52,6 +58,7 @@ await main(async () => {
 	check("a second ending in one run is reported", boot.includes("d2"), boot);
 	check("nothing is delivered while a wait is reading", !boot.includes("d1"), boot);
 	check("a record with no pid stays quiet", !text(all).includes("d3"));
+	check("a live pid is never reported dead", !text(all).includes("d4"));
 	check("one wakeup at boot", atBoot.length === 1, `${atBoot.length} messages`);
 	check("the held result arrives once the read ends", text(all.slice(atBoot.length)).includes("RESULT read-by-wait"));
 	check("a finished run is never also reported as dead", !text(all).includes("[subagent d1] crashed"));

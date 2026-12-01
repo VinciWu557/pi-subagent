@@ -15,13 +15,15 @@ await main(async () => {
 	h.fakeLog = join(h.dir, "fake.log");
 	const server = await startFake(8895, h.fakeLog);
 	const parentSession = join(h.dir, "parent-session.jsonl");
+	const parentSessionId = "01a22c95-0000-7000-8000-00000000c14a";
+	writeFileSync(parentSession, `${JSON.stringify({ type: "session", version: 3, id: parentSessionId, timestamp: new Date().toISOString(), cwd: h.dir })}\n`);
 	const runDir = join(h.agentDir, "subagents", "c14child");
 	const work = makeAgentDir(join(h.dir, "work"));
 	const now = new Date().toISOString();
 	mkdirSync(runDir, { recursive: true });
 	writeFileSync(join(runDir, "run.json"), JSON.stringify({
 		version: 1, handle: "c14child", tmuxSession: "pi-subagent-c14child", runDir,
-		parentSessionFile: parentSession, sessionFile: join(runDir, "session.jsonl"),
+		parentSessionId, parentSessionFile: parentSession, sessionFile: join(runDir, "session.jsonl"),
 		cwd: work, provider: "fake", model: "fake-1", thinking: "off", createdAt: now,
 	}, null, 2));
 	writeFileSync(join(runDir, "status.json"), JSON.stringify({ version: 1, state: "starting", hasStarted: false, updatedAt: now }, null, 2));

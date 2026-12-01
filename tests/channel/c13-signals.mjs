@@ -14,7 +14,7 @@ await main(async () => {
 		const observed = await killBusyChild(surface, port, signal);
 		const graceful = signal === "SIGTERM";
 		check(`${surface}: the busy child is mid-turn`, observed.stateWhileBusy === "busy", observed.stateWhileBusy);
-		check(`${surface}: the pid on disk is the child`, observed.pidIsChild);
+		check("the launcher owns the pid (the child writes none)", observed.pidWrittenByChild === undefined, String(observed.pidWrittenByChild));
 		if (graceful) {
 			check("SIGTERM: the aborted turn writes its line", observed.events.length === 1 && observed.events[0].kind === "aborted", JSON.stringify(observed.events));
 			check("SIGTERM: the process leaves \"exited\"", observed.stateAfter === "exited", observed.stateAfter);
@@ -61,7 +61,7 @@ async function killBusyChild(surface, port, signal) {
 		: [];
 	server.stop();
 	await h.stop();
-	return { pidIsChild: busy.pid === h.child.pid, stateWhileBusy: busy.state, stateAfter: status.state, events };
+	return { pidWrittenByChild: busy.pid, stateWhileBusy: busy.state, stateAfter: status.state, events };
 }
 
 function check(name, pass, detail = "") {

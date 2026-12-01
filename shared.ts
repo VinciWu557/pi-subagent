@@ -36,7 +36,7 @@ export interface RunDescriptor {
 	/** Extra pi CLI flags (tools, isolation) reused when the run is relaunched. */
 	launchArgs?: string[];
 	createdAt: string;
-	/** Pane pid recorded at spawn, so a child that dies before it can report still counts as dead. */
+	/** Pane pid, recorded by the launcher at every launch so a child that dies before it can report still counts as dead. */
 	pid?: number;
 }
 
@@ -48,8 +48,6 @@ export interface RunStatus {
 	childSessionId?: string;
 	updatedAt: string;
 	error?: string;
-	/** The child's own pid, written once it has a session. */
-	pid?: number;
 }
 
 /** view.json. tmux argv the child's exit key runs; written by whoever attached. */
@@ -231,6 +229,18 @@ function readJson(path: string): unknown {
 	}
 }
 
+/** Write a file only when the path is free. Returns false instead of replacing what is there. */
+function createJson(path: string, value: unknown): boolean {
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	try {
+		writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw error;
+	}
+}
+
 function writeJson(path: string, value: unknown): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
@@ -351,14 +361,8 @@ export function wasCrashNotified(runDir: string, afterSeq: number): boolean {
 export function markCrashNotified(runDir: string, kind: string, afterSeq: number): boolean {
 	const marker: CrashMarker = { version: 1, kind, afterSeq, at: new Date().toISOString() };
 	const path = join(runDir, CRASH_FILE);
-	mkdirSync(runDir, { recursive: true, mode: 0o700 });
-	try {
-		// `wx` keeps two parents from claiming the same first notice; the body matches writeJson.
-		writeFileSync(path, `${JSON.stringify(marker, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
-		return true;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-	}
+	// Creating the file claims the first notice, so two parents cannot both send it.
+	if (createJson(path, marker)) return true;
 	// The file is there, so this run ended before. A later ending moves the marker forward.
 	if (wasCrashNotified(runDir, afterSeq)) return false;
 	writeJson(path, marker);
@@ -456,7 +460,6 @@ function parseStatus(value: unknown): RunStatus | undefined {
 		childSessionId: typeof status.childSessionId === "string" ? status.childSessionId : undefined,
 		updatedAt: typeof status.updatedAt === "string" ? status.updatedAt : new Date(0).toISOString(),
 		error: typeof status.error === "string" ? status.error : undefined,
-		pid: typeof status.pid === "number" ? status.pid : undefined,
 	};
 }
 
@@ -517,18 +520,15 @@ export class Run {
 		return Run.load(join(getRunsDir(), handle));
 	}
 
-	static list(parentSessionId?: string, parentSessionFile?: string): Run[] {
+	static list(parentSessionId?: string): Run[] {
 		const root = getRunsDir();
 		if (!existsSync(root)) return [];
 		const runs: Run[] = [];
-		const mine = (run: Run): boolean =>
-			!parentSessionId ||
-			run.parentSessionId === parentSessionId ||
-			(parentSessionFile !== undefined && run.parentSessionFile === parentSessionFile);
 		for (const entry of readdirSync(root, { withFileTypes: true })) {
 			if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
 			const run = Run.load(join(root, entry.name));
-			if (!run || !mine(run)) continue;
+			if (!run) continue;
+			if (parentSessionId && run.parentSessionId !== parentSessionId) continue;
 			runs.push(run);
 		}
 		return runs.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -627,18 +627,14 @@ export class Run {
 	}
 
 	launch(initialArgs: string[] = []): void {
-		// A pid left in status.json belongs to the process that just ended, and it would outrank the
-		// pane pid below until the new child reports its own: that reads as a dead run mid-launch.
-		this.updateStatus({ pid: undefined });
 		launchProcess(this.descriptor, initialArgs);
-		// Recorded here so a child that dies before its first turn is still visibly dead, not
-		// "starting" until the boot grace expires.
-		const pid = panePid(this.descriptor.tmuxSession);
-		if (pid !== undefined) this.updateDescriptor({ pid });
+		// A failed lookup clears the pid instead of leaving the previous process's one to speak for
+		// this launch; a run with no pid is reported as nothing at all, which is the honest answer.
+		this.updateDescriptor({ pid: panePid(this.descriptor.tmuxSession) });
 	}
 
 	get pid(): number | undefined {
-		return this.status.pid ?? this.descriptor.pid;
+		return this.descriptor.pid;
 	}
 
 	queue(payload: InboxMessage): string {
@@ -734,13 +730,13 @@ export class Run {
 	}
 }
 
-export async function inspectRuns(parentSessionId?: string, parentSessionFile?: string): Promise<RunSnapshot[]> {
-	return Promise.all(Run.list(parentSessionId, parentSessionFile).map((run) => run.inspect()));
+export async function inspectRuns(parentSessionId?: string): Promise<RunSnapshot[]> {
+	return Promise.all(Run.list(parentSessionId).map((run) => run.inspect()));
 }
 
-export async function reconcileAll(parentSessionId?: string, parentSessionFile?: string): Promise<ReconcileResult[]> {
+export async function reconcileAll(parentSessionId?: string): Promise<ReconcileResult[]> {
 	const results: ReconcileResult[] = [];
-	for (const run of Run.list(parentSessionId, parentSessionFile)) {
+	for (const run of Run.list(parentSessionId)) {
 		results.push(await run.reconcile());
 	}
 	return results;

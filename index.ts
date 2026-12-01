@@ -138,8 +138,8 @@ function isActive(snapshot: RunSnapshot): boolean {
 	return snapshot.alive || snapshot.state === "starting";
 }
 
-async function activeRuns(sessionId: string, sessionFile?: string): Promise<RunSnapshot[]> {
-	return (await inspectRuns(sessionId, sessionFile)).filter(isActive);
+async function activeRuns(sessionId: string): Promise<RunSnapshot[]> {
+	return (await inspectRuns(sessionId)).filter(isActive);
 }
 
 interface EditorHooks {
@@ -213,7 +213,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 	}
 
 	const openPicker = async (ctx: ExtensionContext): Promise<void> => {
-		const runs = await activeRuns(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
+		const runs = await activeRuns(ctx.sessionManager.getSessionId());
 		if (runs.length === 0) {
 			ctx.ui.notify("No active subagents spawned by this session", "info");
 			return;
@@ -331,7 +331,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			if (!ctx || refreshing) return;
 			refreshing = true;
 			try {
-				const active = await activeRuns(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
+				const active = await activeRuns(ctx.sessionManager.getSessionId());
 				activeCount = active.length;
 				if (active.length === 0) {
 					ctx.ui.setWidget("subagents", undefined);
@@ -397,7 +397,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 		const collectPending = async (): Promise<Pending[]> => {
 			const ctx = widgetContext;
 			if (!ctx) return [];
-			const runs = Run.list(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
+			const runs = Run.list(ctx.sessionManager.getSessionId());
 			const pending: Pending[] = [];
 			for (const run of runs) pending.push(...(await pendingOf(run)));
 			return pending;
@@ -561,7 +561,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 		pi.on("agent_settled", async (event, ctx) => {
 			// Escape aborts the parent run; every child that is still working stops its own turn likewise.
 			if (!event.aborted) return;
-			const runs = await inspectRuns(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
+			const runs = await inspectRuns(ctx.sessionManager.getSessionId());
 			for (const { run, state } of runs) {
 				if (state !== "busy" && state !== "starting") continue;
 				run.queue({ kind: "interrupt" });
@@ -570,7 +570,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 
 		/** Records outlive the parent; only a turn still running has to stop with it. */
 		const stopChildren = async (ctx: ExtensionContext): Promise<void> => {
-			const runs = await inspectRuns(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile());
+			const runs = await inspectRuns(ctx.sessionManager.getSessionId());
 			for (const view of runs) {
 				if (!view.alive) continue;
 				spawnSync("tmux", ["kill-session", "-t", view.run.tmuxSession], { stdio: "ignore" });
@@ -697,8 +697,6 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			childSessionId: ctx.sessionManager.getSessionId(),
 			state: ctx.isIdle() ? "idle" : "busy",
 			error: undefined,
-			// The parent needs a pid to tell "still booting" from "died before it could report".
-			pid: process.pid,
 		});
 		syncSessionName();
 		if (!timer) {
