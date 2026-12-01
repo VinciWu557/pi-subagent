@@ -440,12 +440,18 @@ async function waitSubagent(args: string[]): Promise<void> {
 	if (!handle) usage();
 	const timeoutSeconds = parseTimeout(args);
 	const deadline = Date.now() + timeoutSeconds * 1000;
+	let exitHookInstalled = false;
 
 	while (Date.now() < deadline) {
 		const view = await getRun(handle).reconcile();
 		const { run } = view;
 		// Refreshed every poll so the push channel keeps standing down for as long as this read runs.
 		markReading(run.dir);
+		if (!exitHookInstalled) {
+			exitHookInstalled = true;
+			// `fail` ends the process, which skips every `finally`; an exit hook still runs.
+			process.once("exit", () => clearReading(run.dir));
+		}
 		const state = view.state;
 		if (state === "error") fail(run.error || `${handle} failed`);
 		if (state === "crashed") fail(`${handle} crashed before finishing`);
@@ -529,7 +535,6 @@ async function gcSubagents(args: string[]): Promise<void> {
 
 async function listSubagents(args: string[]): Promise<void> {
 	if (args.length !== 0) usage();
-	// A resumed session has a new id for the same file; either one identifies this session's runs.
 	const runs = await reconcileAll(process.env.PI_SESSION_ID || undefined, process.env.PI_SESSION_FILE || undefined);
 	if (runs.length === 0) {
 		process.stdout.write("No subagents\n");

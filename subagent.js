@@ -1063,10 +1063,15 @@ async function waitSubagent(args) {
     usage();
   const timeoutSeconds = parseTimeout(args);
   const deadline = Date.now() + timeoutSeconds * 1000;
+  let exitHookInstalled = false;
   while (Date.now() < deadline) {
     const view = await getRun(handle).reconcile();
     const { run } = view;
     markReading(run.dir);
+    if (!exitHookInstalled) {
+      exitHookInstalled = true;
+      process.once("exit", () => clearReading(run.dir));
+    }
     const state = view.state;
     if (state === "error")
       fail(run.error || `${handle} failed`);

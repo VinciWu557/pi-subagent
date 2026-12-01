@@ -35,6 +35,7 @@ import {
 	Run,
 	wasCrashNotified,
 	type InboxMessage,
+	type RunEventKind,
 	type RunSnapshot,
 	type RunState,
 } from "./shared.ts";
@@ -74,7 +75,7 @@ const MID_WORK_DEATHS: ReadonlySet<RunState> = new Set(["busy", "starting", "cra
 
 interface Pending {
 	run: Run;
-	kind: "settled" | "aborted" | "crashed";
+	kind: RunEventKind | "crashed";
 	text: string;
 	/** Event seq; absent for a crash, which is deduplicated by its marker file instead. */
 	seq?: number;
@@ -87,7 +88,6 @@ type CompletionDetails =
 	| { kind: Pending["kind"]; handle: string; seq?: number }
 	| { kind: "digest"; items: { handle: string; kind: string; seq?: number }[] };
 
-/** How an ending reads: a normal end, a crash, or a run that stopped mid-turn. */
 function endingLabel(item: Pending): string {
 	if (item.kind === "settled") return "finished";
 	if (item.kind === "aborted") return "was interrupted";
@@ -322,8 +322,6 @@ export default function subagentExtension(pi: ExtensionAPI) {
 		let refreshing = false;
 		let delivering = false;
 		let deliverAgain = false;
-		/** Highest completion already put into this session's context, per run handle. */
-		const delivered = new Map<string, number>();
 		/** Handed to the runtime but not yet seen in the transcript; resending would duplicate it. */
 		const sent = new Map<string, string>();
 		const markKey = (handle: string, seq: number): string => `${handle}:${seq}`;
@@ -387,15 +385,11 @@ export default function subagentExtension(pi: ExtensionAPI) {
 		const pendingOf = async (run: Run): Promise<Pending[]> => {
 			// `subagent wait` is printing this result into the parent's transcript right now.
 			if (isBeingRead(run.dir)) return [];
-			// A `subagent wait` in the parent's own shell advances the file; this map only remembers
-			// what this process confirmed, so the file is the one that can be ahead.
-			const last = Math.max(delivered.get(run.handle) ?? 0, readDeliveredSeq(run.dir));
-			delivered.set(run.handle, last);
+			const last = readDeliveredSeq(run.dir);
 			const events = readRunEvents(run.dir);
 			const fresh = events
 				.filter((event) => event.seq > last && !sent.has(markKey(run.handle, event.seq)))
 				.map((event) => ({ run, kind: event.kind, text: event.text, seq: event.seq }));
-			// A run ends once per turn, so one tick can owe the parent a line and a death at the same time.
 			const crash = await crashPending(run, events.at(-1)?.seq ?? 0);
 			return crash ? [...fresh, crash] : fresh;
 		};
@@ -435,8 +429,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 				const key = markKey(mark.handle, mark.seq);
 				const dir = sent.get(key);
 				sent.delete(key);
-				if (!dir || mark.seq <= (delivered.get(mark.handle) ?? 0)) continue;
-				delivered.set(mark.handle, mark.seq);
+				if (!dir) continue;
 				markDelivered(dir, mark.seq);
 			}
 		};
@@ -476,7 +469,6 @@ export default function subagentExtension(pi: ExtensionAPI) {
 				confirmDelivered(ctx);
 				const pending = await collectPending();
 				if (pending.length === 0) return;
-				// One wakeup for everything that ended while the session was closed.
 				if (boot && pending.length > 1) deliverDigest(pending);
 				else deliverEach(pending);
 			} catch {
@@ -520,7 +512,6 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			deliveryWatcher = undefined;
 		};
 
-		/** The marks a completion message carries, read back from the session entry. */
 		const marksOf = (details: unknown): { handle: string; seq?: number }[] => {
 			const value = details as { kind?: string; handle?: unknown; seq?: unknown; items?: unknown } | undefined;
 			if (value?.kind === "digest" && Array.isArray(value.items)) return value.items as { handle: string; seq?: number }[];
@@ -543,7 +534,6 @@ export default function subagentExtension(pi: ExtensionAPI) {
 
 		pi.on("session_start", async (_event, ctx) => {
 			widgetContext = ctx;
-			delivered.clear();
 			sent.clear();
 			// Delivery is headless: an RPC driver wants the same wakeup the TUI gets.
 			startDelivery();

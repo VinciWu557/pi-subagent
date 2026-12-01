@@ -214,7 +214,6 @@ const LOCK_RELEASE_POLL_MS = 50;
 const LOCK_RELEASE_TIMEOUT_MS = 3000;
 /** A run that has not bound its lock yet is booting, not dead. */
 const START_GRACE_MS = 60_000;
-/** How long a `subagent wait` can go without refreshing its reading marker. */
 const READING_TTL_MS = 30_000;
 const CRASH_FILE = "crashed.json";
 const DAY_MS = 86_400_000;
@@ -522,7 +521,6 @@ export class Run {
 		const root = getRunsDir();
 		if (!existsSync(root)) return [];
 		const runs: Run[] = [];
-		// A resumed session gets a fresh id for the same file, so either one is enough to claim a run.
 		const mine = (run: Run): boolean =>
 			!parentSessionId ||
 			run.parentSessionId === parentSessionId ||
